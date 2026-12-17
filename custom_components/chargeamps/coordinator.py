@@ -34,6 +34,7 @@ class ChargeAmpsDataUpdateCoordinator(DataUpdateCoordinator):
         self._chargepoint_ids = chargepoint_ids or []
         self._completed_energy_baseline: dict[str, float] = {}
         self._completed_session_ids: dict[str, set[int]] = {}
+        self._consecutive_failures = 0
         super().__init__(
             hass,
             _LOGGER,
@@ -49,7 +50,36 @@ class ChargeAmpsDataUpdateCoordinator(DataUpdateCoordinator):
             "total_energy": {},
         }
 
+    # A single failed request to the Charge Amps cloud API (timeouts, 5xx,
+    # truncated payloads) should not mark every entity unavailable. Retry once,
+    # then keep serving the last good data for a limited number of polls.
+    MAX_STALE_FAILURES = 10
+    RETRY_DELAY = 5
+
     async def _async_update_data(self) -> dict[str, Any]:
+        """Update data, tolerating transient API failures."""
+        try:
+            data = await self._async_fetch_data()
+        except UpdateFailed as first_error:
+            _LOGGER.debug("Chargeamps poll failed, retrying in %ss: %s", self.RETRY_DELAY, first_error)
+            await asyncio.sleep(self.RETRY_DELAY)
+            try:
+                data = await self._async_fetch_data()
+            except UpdateFailed as error:
+                self._consecutive_failures += 1
+                if self.data and self.data.get("chargepoints") and self._consecutive_failures <= self.MAX_STALE_FAILURES:
+                    _LOGGER.warning(
+                        "Chargeamps API error (%s/%s in a row), keeping last data: %s",
+                        self._consecutive_failures,
+                        self.MAX_STALE_FAILURES,
+                        error,
+                    )
+                    return self.data
+                raise
+        self._consecutive_failures = 0
+        return data
+
+    async def _async_fetch_data(self) -> dict[str, Any]:
         """Update data via library."""
         try:
             all_chargepoints = await self.client.get_chargepoints()
@@ -102,7 +132,7 @@ class ChargeAmpsDataUpdateCoordinator(DataUpdateCoordinator):
 
             return data
         except Exception as error:
-            _LOGGER.exception("Error updating Chargeamps data")
+            _LOGGER.debug("Error updating Chargeamps data", exc_info=True)
             raise UpdateFailed(f"Error communicating with API: {error}") from error
 
     def sync_total_energy_from_status(self, chargepoint_id: str) -> None:
