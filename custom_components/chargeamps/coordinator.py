@@ -96,6 +96,10 @@ class ChargeAmpsDataUpdateCoordinator(DataUpdateCoordinator):
                 "connector_settings": {},
                 "total_energy": {},
             }
+            # Session baselines are committed only after the whole fetch succeeds, so a
+            # sibling task left running by a failed attempt cannot overwrite them later.
+            baselines: dict[str, float] = {}
+            session_ids: dict[str, set[int]] = {}
 
             async def fetch_cp_data(cp: ChargePoint):
                 """Fetch all data for a single charge point in parallel."""
@@ -119,8 +123,8 @@ class ChargeAmpsDataUpdateCoordinator(DataUpdateCoordinator):
                 # Compute cumulative energy: all completed sessions + any active session not yet recorded
                 completed_ids = {s.id for s in sessions if s.end_time is not None}
                 completed_total = sum((s.total_consumption_kwh or 0.0) for s in sessions if s.end_time is not None)
-                self._completed_energy_baseline[cp.id] = completed_total
-                self._completed_session_ids[cp.id] = completed_ids
+                baselines[cp.id] = completed_total
+                session_ids[cp.id] = completed_ids
 
                 active_total = sum(
                     (cs.total_consumption_kwh or 0.0) for cs in status.connector_statuses if cs.session_id not in completed_ids
@@ -130,6 +134,8 @@ class ChargeAmpsDataUpdateCoordinator(DataUpdateCoordinator):
             # Process all charge points in parallel
             await asyncio.gather(*(fetch_cp_data(cp) for cp in chargepoints))
 
+            self._completed_energy_baseline.update(baselines)
+            self._completed_session_ids.update(session_ids)
             return data
         except Exception as error:
             _LOGGER.debug("Error updating Chargeamps data", exc_info=True)
